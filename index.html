@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>Trails</title>
+  <meta name="theme-color" content="#2f6b4f">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Trails">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="stylesheet" href="vendor/maplibre-gl.css">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <div id="app">
+    <div id="map"></div>
+
+    <div id="hud" hidden></div>
+
+    <div id="map-tools">
+      <button id="btn-basemap" title="Switch between street map and USGS topo">Topo</button>
+      <button id="btn-locate" title="Show my location">&#9678;</button>
+      <button id="btn-offline" title="Offline maps">&#8681; Offline</button>
+    </div>
+
+    <aside id="panel">
+      <header>
+        <h1><span id="park-name">Trails</span> <span id="net-badge" hidden>Offline</span></h1>
+        <nav id="tabs">
+          <button data-tab="trails" class="active">Trails</button>
+          <button data-tab="places">Places</button>
+          <button data-tab="route">Route</button>
+          <button data-tab="progress">My hikes</button>
+          <button data-tab="weather">Weather</button>
+        </nav>
+      </header>
+
+      <!-- TRAILS -->
+      <section id="tab-trails" class="tab active">
+        <input id="trail-search" type="search" placeholder="Search trails">
+        <div class="chips" id="trail-filter">
+          <button data-f="all" class="active">All</button>
+          <button data-f="todo">Not done</button>
+          <button data-f="partial">In progress</button>
+          <button data-f="done">Done</button>
+        </div>
+        <div class="sort">Sort:
+          <select id="trail-sort">
+            <option value="name">Name</option>
+            <option value="len">Length</option>
+            <option value="gain">Elevation gain</option>
+          </select>
+        </div>
+        <div id="trail-detail"></div>
+        <ul id="trail-list" class="list"></ul>
+      </section>
+
+      <!-- PLACES -->
+      <section id="tab-places" class="tab">
+        <input id="place-search" type="search" placeholder="Search places (falls, summits, shelters…)">
+        <div class="chips" id="place-cats"></div>
+        <div class="sort">Sort:
+          <select id="place-sort">
+            <option value="near">Closest to map center</option>
+            <option value="name">Name</option>
+            <option value="ele">Elevation</option>
+          </select>
+        </div>
+        <div id="place-detail"></div>
+        <div class="row">
+          <button id="btn-add-place">Add a place</button>
+          <label class="button">Import waypoints (GPX)<input id="wpt-input" type="file" accept=".gpx,application/gpx+xml" multiple hidden></label>
+        </div>
+        <p class="hint" id="add-place-hint" hidden>Tap the map where the place is.</p>
+        <ul id="place-list" class="list"></ul>
+      </section>
+
+      <!-- ROUTE -->
+      <section id="tab-route" class="tab">
+        <div class="chips" id="route-mode">
+          <button data-m="tap" class="active">Tap points</button>
+          <button data-m="draw">Draw with finger</button>
+          <button data-m="segment">Pick segments</button>
+        </div>
+        <p class="hint" id="route-hint"></p>
+        <label class="hint check-label"><input type="checkbox" id="allow-unofficial"> Allow unofficial paths in routes (shown dashed on the map)</label>
+        <div class="row">
+          <button id="route-undo">Undo</button>
+          <button id="route-clear">Clear</button>
+        </div>
+        <div id="route-summary"></div>
+        <div id="precheck"></div>
+      </section>
+
+      <!-- PROGRESS -->
+      <section id="tab-progress" class="tab">
+        <div id="progress-stats" class="stats"></div>
+        <div class="row">
+          <button id="btn-record" class="primary">Record a hike</button>
+          <label class="button">Import GPX<input id="gpx-input" type="file" accept=".gpx,application/gpx+xml" hidden></label>
+        </div>
+        <p class="hint">Recording or importing a track marks every trail segment you covered (80%+) as done.</p>
+        <div id="import-result"></div>
+        <div id="pace-card"></div>
+        <h3>Completed trails</h3>
+        <ul id="done-list" class="list"></ul>
+        <h3>Hike log</h3>
+        <ul id="hike-log" class="list"></ul>
+        <details>
+          <summary>Backup</summary>
+          <p class="hint">Progress is saved in this browser. Export a backup to move it to another device.</p>
+          <div class="row">
+            <button id="btn-export">Export progress</button>
+            <label class="button">Import progress<input id="progress-input" type="file" accept=".json" hidden></label>
+            <button id="btn-reset" class="danger">Reset</button>
+          </div>
+        </details>
+      </section>
+
+      <!-- WEATHER -->
+      <section id="tab-weather" class="tab">
+        <p class="hint" id="weather-where"></p>
+        <div class="row"><button id="weather-refresh">Forecast for map center</button></div>
+        <div id="weather"></div>
+      </section>
+
+      <!-- OFFLINE (opened from the map's Offline button) -->
+      <section id="tab-offline" class="tab">
+        <h3 style="margin-top:4px">Whole park</h3>
+        <div id="offline-park"></div>
+        <h3>Saved routes</h3>
+        <p class="hint">Build a route, then tap <b>Save offline</b> on its card. Saves just the map around that route, a few MB each.</p>
+        <ul id="offline-routes" class="list"></ul>
+        <label class="hint check-label"><input type="checkbox" id="show-saved"> Shade saved areas on the map</label>
+        <h3>Works without signal</h3>
+        <p class="hint">Once downloaded: the topo map, every trail and place, building routes, GPS position and recording, and marking trails done. Weather and the street map need signal.</p>
+        <div id="offline-install" class="hint"></div>
+        <div id="offline-storage" class="hint"></div>
+      </section>
+
+      <footer id="attribution"></footer>
+    </aside>
+  </div>
+
+  <div id="toast" hidden></div>
+
+  <script src="vendor/maplibre-gl.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
