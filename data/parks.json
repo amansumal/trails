@@ -1,0 +1,32 @@
+[
+ {
+  "id": "francis-marion",
+  "name": "Francis Marion National Forest",
+  "short": "Francis Marion",
+  "agency": "usfs",
+  "center": [
+   -79.7033,
+   33.12466
+  ],
+  "trails": 13,
+  "miles": 173,
+  "places": 37,
+  "built": "2026-11-26",
+  "mapBytes": 23706552
+ },
+ {
+  "id": "shenandoah",
+  "name": "Shenandoah National Park",
+  "short": "Shenandoah",
+  "agency": "nps",
+  "center": [
+   -78.50495,
+   38.47131
+  ],
+  "trails": 201,
+  "miles": 528,
+  "places": 577,
+  "built": "2026-11-26",
+  "mapBytes": 39216393
+ }
+]

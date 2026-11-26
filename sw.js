@@ -6,12 +6,12 @@
 //    (park download or saved routes), otherwise from the network.
 //  * Anything on other sites (street map, weather) goes straight to the network.
 
-const SHELL = "trail-shell-v6";
+const SHELL = "trail-shell-v9";
 const SHELL_FILES = [
-  "./", "index.html", "css/app.css", "js/app.js", "js/graph.js",
+  "./", "index.html", "css/app.css", "js/app.js", "js/graph.js", "js/config.js", "js/permits.js",
   "vendor/maplibre-gl.js", "vendor/maplibre-gl.css",
   "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png", "icons/apple-touch-icon.png",
-  "data/network.json", "tiles/topo/manifest.json",
+  "data/parks.json",   // each park's data and map manifest are saved the first time that park is opened
 ];
 const NETWORK_TIMEOUT_MS = 4000;
 

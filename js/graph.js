@@ -132,9 +132,24 @@ export function buildGraph(net) {
     arr.push(i);
   });
   const edgeById = new Map(net.edges.map((e) => [e.id, e]));
-  // route finding treats unofficial/informal paths as 6x longer, so it only uses them when there's no real alternative
-  const penalty = new Map(net.edges.filter((e) => e.u).map((e) => [e.id, 6]));
-  return { net, n, xy, adj, pairEdge, proj, grid, cell, edgeById, penalty, avoid: true };
+  const g = { net, n, xy, adj, pairEdge, proj, grid, cell, edgeById, penalty: new Map(), avoid: true };
+  setPenalties(g, {});
+  return g;
+}
+
+/**
+ * Route finding treats paths you'd rather avoid as longer, so it only uses them when
+ * there's no real alternative: unofficial/informal paths count 6x, trails shared with
+ * ATVs/dirt bikes 4x. Pass false to allow either.
+ */
+export function setPenalties(g, { unofficial = true, motorized = true } = {}) {
+  g.penalty.clear();
+  for (const e of g.net.edges) {
+    let f = 1;
+    if (unofficial && e.u) f = Math.max(f, 6);
+    if (motorized && e.m) f = Math.max(f, 4);
+    if (f > 1) g.penalty.set(e.id, f);
+  }
 }
 
 // Graph nodes within `radius` metres of a lon/lat, nearest first.
@@ -466,7 +481,7 @@ export function summarizeRoute(g, nodes) {
   const net = g.net;
   const coords = nodes.map((i) => [net.nodes[i][0], net.nodes[i][1]]);
   const legs = [];
-  let unofficial = 0;
+  let unofficial = 0, motorized = 0;
   const unofficialWhy = new Set();
   const profile = [[0, net.nodes[nodes[0]]?.[2] ?? null]];
   const cum = [0];
@@ -480,13 +495,14 @@ export function summarizeRoute(g, nodes) {
     const eid = g.pairEdge.get(a < b ? `${a}-${b}` : `${b}-${a}`);
     const edge = eid !== undefined ? g.edgeById.get(eid) : null;
     if (edge?.u) { unofficial += d; unofficialWhy.add(edge.why || "Unofficial path"); }
+    if (edge?.m) motorized += d;
     const name = (edge && edge.name) || "Unnamed connector";
     const lastLeg = legs[legs.length - 1];
     if (lastLeg && lastLeg.name === name) lastLeg.len += d;
     else legs.push({ name, len: d });
   }
   const { gain, loss } = gainLoss(profile.map((p) => p[1]));
-  return { coords, cum, len, gain, loss, legs, profile, unofficial, unofficialWhy: [...unofficialWhy] };
+  return { coords, cum, len, gain, loss, legs, profile, unofficial, unofficialWhy: [...unofficialWhy], motorized };
 }
 
 export function gainLoss(elevs, threshold = 4) {
@@ -592,7 +608,7 @@ export function parseGpxWaypoints(text) {
 export function toGpx(name, coords, elev = [], times = null) {
   const esc = (s) => s.replace(/[<&>"]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[c]));
   const pts = coords
-    .map((c, i) => `    <trkpt lat="${c[1].toFixed(6)}" lon="${c[0].toFixed(6)}">${elev[i] != null ? `<ele>${elev[i]}</ele>` : ""}${times?.[i] ? `<time>${new Date(times[i]).toISOString()}</time>` : ""}</trkpt>`)
+    .map((c, i) => `    <trkpt lat="${c[1].toFixed(6)}" lon="${c[0].toFixed(6)}">${elev[i] != null ? `<ele>${elev[i]}</ele>` : ""}${times?.[i] != null ? `<time>${new Date(times[i]).toISOString()}</time>` : ""}</trkpt>`)
     .join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1" creator="Trail app" xmlns="http://www.topografix.com/GPX/1/1">
@@ -664,6 +680,12 @@ export function chunkTrack(g, coords, times, chunkM = 500) {
   let dist = 0, secs = 0, elevs = [eles[0]];
   for (let i = 1; i < coords.length; i++) {
     const d = haversine(coords[i - 1], coords[i]);
+    if (times[i] == null || times[i - 1] == null) {
+      // a stretch with no timestamps (filled in along the trail after the screen was locked):
+      // drop the current piece, so the gap never counts toward pace
+      dist = 0; secs = 0; elevs = [eles[i]];
+      continue;
+    }
     const dt = (times[i] - times[i - 1]) / 1000;
     if (dt <= 0) continue;
     if (d / dt >= 0.2) { dist += d; secs += dt; }      // moving (slower than ~0.7 km/h counts as stopped)
@@ -702,11 +724,11 @@ function fitPaceOnce(chunks, prior, lambda) {
   const t0 = [prior.a, prior.b, prior.c];
   const A = [[lambda, 0, 0], [0, lambda, 0], [0, 0, lambda]];
   const r = t0.map((v) => v * lambda);
-  for (const [km, up, down, min] of chunks) {
+  for (const [km, up, down, min, w = 1] of chunks) {   // optional 5th value: weight (recent hikes count more)
     const x = [km, up, down];
     for (let i = 0; i < 3; i++) {
-      r[i] += x[i] * min;
-      for (let j = 0; j < 3; j++) A[i][j] += x[i] * x[j];
+      r[i] += w * x[i] * min;
+      for (let j = 0; j < 3; j++) A[i][j] += w * x[i] * x[j];
     }
   }
   const t = solve3(A, r);
@@ -758,15 +780,97 @@ export function sunTimes(date, lat, lon) {
 export function parseGpxTrack(text) {
   const coords = [], times = [];
   const re = /<(trkpt|rtept)\b([^>]*?)(\/>|>([\s\S]*?)<\/\1>)/g;
-  let m, allTimed = true;
+  let m, timed = 0;
   while ((m = re.exec(text))) {
     const lat = /\blat="([-\d.]+)"/.exec(m[2]), lon = /\blon="([-\d.]+)"/.exec(m[2]);
     if (!lat || !lon) continue;
     coords.push([+lon[1], +lat[1]]);
     const t = m[4] && /<time>([^<]+)<\/time>/.exec(m[4]);
     const ms = t ? Date.parse(t[1]) : NaN;
-    if (isNaN(ms)) allTimed = false;
-    times.push(ms);
+    if (!isNaN(ms)) timed++;
+    times.push(isNaN(ms) ? null : ms);
   }
-  return { coords, times: allTimed && coords.length ? times : null };
+  // keep timestamps if most points have them (untimed stretches are skipped for pace)
+  return { coords, times: coords.length && timed >= coords.length * 0.8 ? times : null };
+}
+
+/**
+ * How far off predictions usually are, as a spread on the log scale (0.15 ~ ±15%).
+ * ratios = actual / predicted moving time for past hikes. Blends with a default
+ * ±15% until there are several hikes, so the range never gets falsely narrow.
+ */
+export function paceSpread(ratios, prior = 0.15, priorWeight = 2) {
+  const logs = ratios.filter((r) => r > 0).map(Math.log);
+  const ss = logs.reduce((s, x) => s + x * x, 0);
+  return Math.sqrt((ss + priorWeight * prior * prior) / (logs.length + priorWeight));
+}
+
+// 80% range around a prediction: [low, high] minutes.
+export function predictRange(minutes, spread) {
+  const k = 1.28 * spread;
+  return [minutes * Math.exp(-k), minutes * Math.exp(k)];
+}
+
+/**
+ * Join two recorded points across a gap (screen was locked) along the trails, if
+ * both are on or near a trail and the trail route is plausible. Returns the
+ * trail coordinates between them, or null to leave a straight line.
+ */
+export function fillGap(g, from, to) {
+  const a = nearbyNodes(g, from, 60)[0], b = nearbyNodes(g, to, 60)[0];
+  if (!a || !b || a.i === b.i) return null;
+  const straight = haversine(from, to);
+  const was = g.avoid;
+  g.avoid = false;   // you may really have walked an unofficial path
+  try {
+    const sp = shortestPath(g, a.i, b.i, straight * 3 + 800);
+    if (!sp || sp.dist > straight * 3 + 800) return null;
+    return sp.nodes.map((i) => [g.net.nodes[i][0], g.net.nodes[i][1]]);
+  } finally { g.avoid = was; }
+}
+
+// Compass bearing in degrees (0 = north) from a to b.
+export function bearing(a, b) {
+  const rad = Math.PI / 180;
+  const y = Math.sin((b[0] - a[0]) * rad) * Math.cos(b[1] * rad);
+  const x = Math.cos(a[1] * rad) * Math.sin(b[1] * rad) - Math.sin(a[1] * rad) * Math.cos(b[1] * rad) * Math.cos((b[0] - a[0]) * rad);
+  return ((Math.atan2(y, x) / rad) + 360) % 360;
+}
+
+export function compassWord(deg) {
+  return ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"][Math.round(deg / 45) % 8];
+}
+
+// Closest point on any trail (anywhere along a segment, not just at vertices): { point, dist, name, edgeId }
+export function nearestOnTrail(g, lonlat, radius = 2000) {
+  const near = nearbyNodes(g, lonlat, radius);
+  if (!near.length) return null;
+  const p = g.proj(lonlat);
+  let best = null;
+  const seen = new Set();
+  for (const { i } of near.slice(0, 40)) {
+    for (const [j, , eid] of g.adj[i]) {
+      const key = i < j ? `${i}-${j}` : `${j}-${i}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const r = pointSegDist(p, g.xy[i], g.xy[j]);
+      if (!best || r.d < best.dist) {
+        const A = g.net.nodes[i], B = g.net.nodes[j];
+        best = { dist: r.d, point: [A[0] + r.t * (B[0] - A[0]), A[1] + r.t * (B[1] - A[1])], edgeId: eid, name: g.edgeById.get(eid).name };
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * General effort rating for parks where Shenandoah's mountain formula doesn't fit
+ * (flat forests, coastal parks). Every 800 ft of climbing counts like an extra mile
+ * (the usual hiking rule of thumb: ~1 hour per 2,000 ft vs ~2.5 mph on the flat).
+ * This is the app's own rating, not an official one.
+ */
+export function effortDifficulty(gainM, lenM) {
+  const effortMi = lenM / MI + (gainM * FT) / 800;
+  const level = [3, 6, 10, 15].filter((x) => effortMi >= x).length;
+  return { score: effortMi, level, label: ["Easy", "Moderate", "Challenging", "Hard", "Very hard"][level] };
 }

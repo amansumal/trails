@@ -3,7 +3,11 @@ import {
   locateOnRoute, parseGpx, toGpx, edgeKey, gainLoss, haversine, lineLength,
   nearbyNodes, nearestByTrail, parseGpxWaypoints,
   npsDifficulty, steepest, chunkTrack, fitPace, predictMinutes, sunTimes, parseGpxTrack, eleAt,
+  paceSpread, predictRange, fillGap, bearing, compassWord, nearestOnTrail,
+  setPenalties, effortDifficulty,
 } from "./graph.js";
+import { NPS_API_KEY, NPS_PARK_CODE, PARK_CONDITIONS_URL, PARK_TEXT_ALERTS } from "./config.js";
+import { PERMITS } from "./permits.js";
 
 /* global maplibregl */
 
@@ -21,10 +25,16 @@ const today = () => new Date().toISOString().slice(0, 10);
 let net, g, map;
 let store = { done: {}, hikes: [], places: [], placeCats: null, offlinePark: null, offlineRoutes: [] };  // done: edgeKey -> date first hiked
 let storeKey = "trailapp:v1";
+let parkId = null;          // e.g. "shenandoah"; null = older single-park layout (data/network.json)
+let parksIndex = [];        // data/parks.json
+const PARK_KEY = "trailapp:park";
+const meta = () => net?.meta || {};
+const dataUrl = (id) => (id ? `data/${id}/network.json` : "data/network.json");
+const tilesBase = () => (parkId ? `tiles/${parkId}/topo/` : "tiles/topo/");
 const keyOf = new Map();                    // edge id -> stable key
 const trailByName = new Map();
 const state = {
-  tab: "trails", filter: "all", sort: "name", search: "", selected: null,
+  tab: "", filter: "all", sort: "name", search: "", selected: null,
   routeMode: "tap", pieces: [], route: null, routeNodes: null,
   placeSearch: "", placeSort: "near", selectedPlace: null, addingPlace: false, draftPlace: null,
   topo: false, watchId: null, here: null, recording: false, track: [], following: false,
@@ -76,30 +86,67 @@ function trailProgress(t) {
 // Time estimates come from your own pace once you've recorded timed hikes (see graph.js fitPace),
 // otherwise from standard rules: 2.5 mph on the flat plus ~30 min per 1,000 ft of climbing.
 let paceModel = null;
-function refitPace() {
-  const chunks = store.hikes.flatMap((h) => h.chunks || []);
-  paceModel = chunks.length >= 3 ? fitPace(chunks) : null;
+let paceSpreadValue = 0.15;
+const RECENCY_HALF_LIFE_DAYS = 180;   // a hike from 6 months ago counts half as much as today's
+// Hikes from every park on this device: your pace is the same wherever you hike.
+function allHikes() {
+  const out = [...store.hikes];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!/^trailapp:v1:[^:]+$/.test(k) || k === storeKey) continue;
+      out.push(...(JSON.parse(localStorage.getItem(k) || "{}").hikes || []));
+    }
+  } catch { /* storage unavailable */ }
+  return out;
 }
+function refitPace() {
+  const now = Date.now();
+  const hikes = allHikes();
+  const chunks = hikes.flatMap((h) => {
+    const age = Math.max(0, (now - Date.parse(h.date || today())) / 864e5);
+    const w = Math.pow(0.5, age / RECENCY_HALF_LIFE_DAYS);
+    return (h.chunks || []).map((c) => [c[0], c[1], c[2], c[3], w]);
+  });
+  paceModel = chunks.length >= 3 ? fitPace(chunks) : null;
+  // how far off the predictions have been on your hikes -> width of the time range
+  const ratios = hikes.filter((h) => h.actual?.moving && h.actual.len > 500)
+    .map((h) => h.actual.moving / predictMinutes(paceModel, h.actual.len, h.actual.gain, h.actual.loss));
+  paceSpreadValue = paceSpread(ratios);
+}
+function timeRange(lenM, gainM, lossM) {
+  const pred = predictMinutes(paceModel, lenM, gainM, lossM);
+  const [lo, hi] = predictRange(pred, paceSpreadValue);
+  return { pred, lo, hi };
+}
+const clock = (min) => `${Math.floor(min / 60)}:${String(Math.round(min % 60)).padStart(2, "0")}`.replace(/:60$/, ":59");
 function fmtMin(min) {
   const hh = Math.floor(min / 60), mm = Math.round(min - hh * 60);
   return hh ? `${hh} h ${String(mm).padStart(2, "0")} min` : `${mm} min`;
 }
 function hikeTime(lenM, gainM, lossM = gainM) {
-  return fmtMin(predictMinutes(paceModel, lenM, gainM, lossM));
+  const { lo, hi } = timeRange(lenM, gainM, lossM);
+  return `${clock(lo)}–${clock(hi)} h`;
 }
 
 const NPS_URL = "https://www.nps.gov/shen/planyourvisit/how-to-determine-hiking-difficulty.htm";
 
-// Official park difficulty + steep-section warning + what it means for you.
+// Which difficulty scale this park uses: Shenandoah's NPS formula (mountains) or the app's effort rating.
+const usesNpsScale = () => (meta().difficulty || "shenandoah") === "shenandoah";
+function parkDifficulty(gainM, lenM) {
+  return usesNpsScale() ? { ...npsDifficulty(gainM, lenM), kind: "nps" } : { ...effortDifficulty(gainM, lenM), kind: "effort" };
+}
+
+// Park difficulty + steep-section warning + what it means for you.
 function difficultyHtml(lenM, gainM, lossM, profile, note = "") {
-  const d = npsDifficulty(gainM, lenM);
+  const d = parkDifficulty(gainM, lenM);
   const st = steepest(profile, 300);
   const g = Math.abs(st.grade);
   const steep = g >= 0.15
     ? `<div class="hint">⚠ Steep section: ${Math.round(g * 100)}% average grade for ${ft(st.len)} ft (${st.grade > 0 ? "climbing" : "descending"}).${d.level <= 1 ? " The park's formula can underrate short, steep hikes like this one." : ""}</div>`
     : "";
-  const pred = predictMinutes(paceModel, lenM, gainM, lossM);
-  const past = store.hikes.map((h) => h.actual?.moving).filter((x) => x > 0);
+  const { pred, lo, hi } = timeRange(lenM, gainM, lossM);
+  const past = allHikes().map((h) => h.actual?.moving).filter((x) => x > 0);
   let you = "";
   if (past.length >= 3) {
     const pct = Math.round((past.filter((x) => x < pred).length / past.length) * 100);
@@ -107,10 +154,12 @@ function difficultyHtml(lenM, gainM, lossM, profile, note = "") {
   }
   return `
     <div class="diff"><span class="pill lvl${d.level}">${d.label}</span>
-      <span class="meta">NPS rating ${Math.round(d.score)}${note ? ` · ${esc(note)}` : ""}</span></div>
-    <div class="hint">Official difficulty from the <a href="${NPS_URL}" target="_blank" rel="noopener">Shenandoah National Park scale</a> (√ of elevation gain in ft × 2 × miles).</div>
+      <span class="meta">${d.kind === "nps" ? `NPS rating ${Math.round(d.score)}` : `effort ${d.score.toFixed(1)} mi`}${note ? ` · ${esc(note)}` : ""}</span></div>
+    <div class="hint">${d.kind === "nps"
+      ? `Difficulty from the <a href="${NPS_URL}" target="_blank" rel="noopener">Shenandoah National Park scale</a> (√ of elevation gain in ft × 2 × miles).`
+      : "The app's own effort rating, not an official one: distance plus climbing, where every 800 ft of climbing counts like an extra mile."}</div>
     ${steep}
-    <div class="hint"><b>For you:</b> about ${fmtMin(pred)} of moving time${paceModel ? ", based on your recorded pace" : " at a standard pace (record hikes to personalize)"}${you}.</div>`;
+    <div class="hint"><b>For you:</b> about ${fmtMin(pred)} of moving time, likely ${fmtMin(lo)} to ${fmtMin(hi)}${paceModel ? " (from your recorded pace)" : " (standard pace; record hikes to personalize)"}${you}.</div>`;
 }
 
 // Chain a trail's segments end to end so its elevation profile reads in order.
@@ -190,7 +239,7 @@ function trailsGeoJSON() {
     type: "FeatureCollection",
     features: net.edges.map((e) => ({
       type: "Feature",
-      properties: { id: e.id, name: e.name || "", done: isDone(e) ? 1 : 0, named: e.name ? 1 : 0, u: e.u ? 1 : 0, why: e.why || "" },
+      properties: { id: e.id, name: e.r ? "" : e.name || "", done: isDone(e) ? 1 : 0, named: e.name && !e.r ? 1 : 0, u: e.u ? 1 : 0, why: e.why || "", m: e.m ? 1 : 0 },
       geometry: { type: "LineString", coordinates: e.nodes.map((i) => [net.nodes[i][0], net.nodes[i][1]]) },
     })),
   };
@@ -221,13 +270,14 @@ async function initMap() {
     attributionControl: { compact: true },
   });
   window._map = map; // handy in the browser console
+  window._state = state;
   map.addControl(new maplibregl.ScaleControl({ unit: "imperial" }), "bottom-left");
   await new Promise((res) => map.on("load", res));
 
   // topo map: from this app's own tiles when they've been built (works offline), else from USGS online
   const tm = tileManifest;
   map.addSource("topo", tm
-    ? { type: "raster", tiles: [new URL("tiles/topo/{z}/{x}/{y}.png", location.href).href.replace(/%7B/g, "{").replace(/%7D/g, "}")],
+    ? { type: "raster", tiles: [new URL(`${tilesBase()}{z}/{x}/{y}.png`, location.href).href.replace(/%7B/g, "{").replace(/%7D/g, "}")],
         tileSize: 256, minzoom: tm.minzoom, maxzoom: tm.maxzoom, bounds: tm.bounds, attribution: tm.attribution }
     : { type: "raster", tiles: [TOPO_TILES], tileSize: 256, maxzoom: 16, attribution: "USGS The National Map" });
   map.addLayer({ id: "topo", type: "raster", source: "topo", layout: { visibility: "none" } });
@@ -244,7 +294,7 @@ async function initMap() {
     paint: { "line-color": ["case", ["==", ["get", "done"], 1], "#2e8b57", "#8b5e3c"], "line-width": width, "line-dasharray": [1.5, 1.5], "line-opacity": 0.9 } });
   map.addLayer({ id: "trails", type: "line", source: "trails", filter: ["!=", ["get", "u"], 1], layout: { "line-cap": "round", "line-join": "round" },
     paint: {
-      "line-color": ["case", ["==", ["get", "done"], 1], "#2e8b57", ["==", ["get", "named"], 1], "#c0592b", "#9a8f80"],
+      "line-color": ["case", ["==", ["get", "done"], 1], "#2e8b57", ["==", ["get", "m"], 1], "#7c5a2b", ["==", ["get", "named"], 1], "#c0592b", "#9a8f80"],
       "line-width": width,
     } });
   map.addLayer({ id: "trail-selected", type: "line", source: "trails", filter: ["==", ["get", "name"], "\u0000"],
@@ -281,7 +331,13 @@ async function initMap() {
       } : {}),
     },
     paint: { "text-color": "#1f2a24", "text-halo-color": "#fff", "text-halo-width": 1.5 } });
+  map.addSource("guide", { type: "geojson", data: fc() });
+  map.addLayer({ id: "guide", type: "line", source: "guide",
+    paint: { "line-color": "#db2777", "line-width": 3, "line-dasharray": [1, 1.5] } });
+  map.addImage("me-arrow", makeArrow(), { pixelRatio: 2 });
   map.addSource("here", { type: "geojson", data: fc() });
+  map.addLayer({ id: "here-arrow", type: "symbol", source: "here", filter: [">=", ["get", "heading"], 0],
+    layout: { "icon-image": "me-arrow", "icon-rotate": ["get", "heading"], "icon-rotation-alignment": "map", "icon-allow-overlap": true, "icon-ignore-placement": true } });
   map.addLayer({ id: "here", type: "circle", source: "here",
     paint: { "circle-radius": 8, "circle-color": "#1d9bf0", "circle-stroke-color": "#fff", "circle-stroke-width": 3 } });
 
@@ -366,6 +422,9 @@ function selectTrail(name, zoom = true) {
       </div>
       <canvas class="profile"></canvas>
       ${difficultyHtml(t.len, Math.max(gl.gain, gl.loss), Math.min(gl.gain, gl.loss), profile, "one way, uphill direction")}
+      ${sharedUseHtml(t.edges)}
+      ${permitHtml(permitsFor(t.edges))}
+      ${alertsHtml(alertsFor([t.name]))}
       ${t.edges.some((id) => g.edgeById.get(id).u) ? `<div class="alert">⚠ Parts of this are unofficial paths: ${esc([...new Set(t.edges.map((id) => g.edgeById.get(id).why).filter(Boolean))].join("; "))}.</div>` : ""}
       <div class="hint">${p.complete ? `Completed ${esc(p.date)}` : p.frac > 0 ? `${mi(p.doneLen)} of ${mi(t.len)} mi hiked` : "Not hiked yet"}</div>
       ${placesOnTrail(name)}
@@ -668,6 +727,9 @@ function renderRoute() {
       </div>
       <canvas class="profile"></canvas>
       ${difficultyHtml(r.len, r.gain, r.loss, r.profile)}
+      ${permitHtml(permitsFor(routeEdgeIds(state.routeNodes)))}
+      ${alertsHtml(alertsFor(routeTrailNames(r)))}
+      ${r.motorized > 0 ? `<div class="alert">🏍 ${(r.motorized / M_PER_MI).toFixed(2)} mi on trails shared with ATVs or dirt bikes.</div>` : ""}
       ${r.unofficial > 0 ? `<div class="alert">⚠ ${(r.unofficial / M_PER_MI).toFixed(2)} mi on unofficial paths (${esc(r.unofficialWhy.join("; "))}). These aren't maintained trails and may be faint, closed or unsafe.</div>` : ""}
       <div class="hint" id="route-offline"></div>
       <ol class="legs">${r.legs.map((l) => `<li>${esc(l.name)} <span class="meta">${(l.len / M_PER_MI).toFixed(2)} mi</span></li>`).join("")}</ol>
@@ -742,13 +804,14 @@ function analyzeTrack(coords, times) {
   const { gain, loss } = gainLoss(eles, 4);
   let moving = 0;
   if (times) for (let i = 1; i < coords.length; i++) {
+    if (times[i] == null || times[i - 1] == null) continue;   // filled-in gap: no timing
     const dt = (times[i] - times[i - 1]) / 1000;
     if (dt > 0 && haversine(coords[i - 1], coords[i]) / dt >= 0.2) moving += dt;
   }
   return {
     len: lineLength(coords), gain, loss,
     moving: times ? moving / 60 : null,
-    total: times ? (times[times.length - 1] - times[0]) / 60000 : null,
+    total: times ? (times.findLast((x) => x != null) - times.find((x) => x != null)) / 60000 : null,
   };
 }
 
@@ -832,7 +895,8 @@ function renderPace() {
       <div><b>+${Math.round(upPer1000)} min</b>per 1,000 ft up</div>
       <div><b>+${Math.round(downPer1000)} min</b>per 1,000 ft down</div>
     </div>
-    <div class="hint">Learned from ${timed.length} timed hike${timed.length > 1 ? "s" : ""} (${(m.km / 1.609344).toFixed(1)} mi of moving data, stops excluded), blended with standard hiking rules until there's plenty of your own data.</div>
+    <div class="hint">Learned from ${timed.length} timed hike${timed.length > 1 ? "s" : ""} (${(m.km / 1.609344).toFixed(1)} mi of moving data, stops excluded), blended with standard hiking rules until there's plenty of your own data. Recent hikes count more: one from 6 months ago counts half as much.</div>
+    <div class="hint">Time estimates are shown as a range that covers about 8 in 10 hikes; it's currently ±${Math.round((Math.exp(1.28 * paceSpreadValue) - 1) * 100)}% and narrows as your hikes match the predictions.</div>
     ${errTxt}${planTxt}</div>`;
 }
 
@@ -865,7 +929,9 @@ function stopWatch() {
   if (state.watchId !== null) navigator.geolocation.clearWatch(state.watchId);
   state.watchId = null;
   state.here = null;
+  state.guide = null;
   setData("here", fc());
+  setData("guide", fc());
   $("#btn-locate").classList.remove("on");
   updateHud();
 }
@@ -874,19 +940,127 @@ function onPosition(pos) {
   const p = [pos.coords.longitude, pos.coords.latitude];
   const first = !state.here;
   state.here = p;
-  setData("here", fc([{ type: "Feature", properties: {}, geometry: { type: "Point", coordinates: p } }]));
+  // direction of travel from GPS, when moving and the compass isn't giving readings
+  const h = pos.coords.heading;
+  if (h != null && !isNaN(h) && (pos.coords.speed ?? 0) > 0.7 && Date.now() - (state.compassAt || 0) > 3000) {
+    state.heading = h;
+    state.headingAt = Date.now();
+  }
   if (first) map.easeTo({ center: p, zoom: Math.max(map.getZoom(), 14) });
   if (state.recording && pos.coords.accuracy < 60) {
     const last = state.track[state.track.length - 1];
+    const lastT = state.trackTimes[state.trackTimes.length - 1];
+    const now = pos.timestamp || Date.now();
     if (!last || haversine(last, p) > 5) {
+      // back after a pause in GPS (screen was locked): follow the trails across the gap
+      if (last && lastT && now - lastT > 45000 && haversine(last, p) > 80) {
+        const fill = fillGap(g, last, p);
+        if (fill) {
+          for (const c of fill) { state.track.push(c); state.trackTimes.push(null); }
+          toast(`Filled in ${mi(lineLength([last, ...fill, p]))} mi along the trail while GPS was paused.`, 5000);
+        }
+      }
       state.track.push(p);
-      state.trackTimes.push(pos.timestamp || Date.now());
+      state.trackTimes.push(now);
       setData("track", fc([line(state.track)]));
       saveRecording();
     }
   }
-  updateHud();
+  drawHere();
 }
+
+// ---- compass
+function onOrientation(e) {
+  let h = null;
+  if (typeof e.webkitCompassHeading === "number" && !isNaN(e.webkitCompassHeading)) h = e.webkitCompassHeading;  // iPhone
+  else if (e.absolute && e.alpha != null) h = 360 - e.alpha;                                                      // Android
+  if (h == null) return;
+  const screenAngle = screen.orientation?.angle ?? window.orientation ?? 0;
+  state.heading = (h + screenAngle + 360) % 360;
+  state.headingAt = state.compassAt = Date.now();
+  drawHere();
+}
+function enableCompass() {
+  if (state.compassOn) return;
+  state.compassOn = true;
+  // Listen first: if the phone doesn't allow it, readings simply never arrive.
+  window.addEventListener("ondeviceorientationabsolute" in window ? "deviceorientationabsolute" : "deviceorientation", onOrientation);
+  // iPhone only sends compass readings after asking, and the ask must come from a tap.
+  try {
+    if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function") {
+      DeviceOrientationEvent.requestPermission().catch(() => {});
+    }
+  } catch { /* not available */ }
+}
+
+function makeArrow() {
+  const s = 96, c = document.createElement("canvas");
+  c.width = c.height = s;
+  const x = c.getContext("2d");
+  const grad = x.createLinearGradient(s / 2, 4, s / 2, s / 2);
+  grad.addColorStop(0, "rgba(29,155,240,0.85)");
+  grad.addColorStop(1, "rgba(29,155,240,0.05)");
+  x.beginPath();
+  x.moveTo(s / 2, 4);                 // tip (north, before rotation)
+  x.lineTo(s / 2 + 26, s / 2);
+  x.lineTo(s / 2 - 26, s / 2);
+  x.closePath();
+  x.fillStyle = grad;
+  x.fill();
+  return x.getImageData(0, 0, s, s);
+}
+
+// Redraw the position dot/arrow and off-trail guidance (at most once per frame).
+let herePending = false;
+function drawHere() {
+  if (herePending) return;
+  herePending = true;
+  requestAnimationFrame(() => {
+    herePending = false;
+    if (!state.here) { setData("here", fc()); setData("guide", fc()); updateHud(); return; }
+    const fresh = state.heading != null && Date.now() - (state.headingAt || 0) < 15000;
+    setData("here", fc([{ type: "Feature", properties: { heading: fresh ? state.heading : -1 }, geometry: { type: "Point", coordinates: state.here } }]));
+    updateGuide();
+    updateHud();
+  });
+}
+
+function pointAlong(route, along) {
+  const { coords, cum } = route;
+  for (let i = 1; i < coords.length; i++) {
+    if (cum[i] >= along) {
+      const t = (along - cum[i - 1]) / ((cum[i] - cum[i - 1]) || 1);
+      return [coords[i - 1][0] + t * (coords[i][0] - coords[i - 1][0]), coords[i - 1][1] + t * (coords[i][1] - coords[i - 1][1])];
+    }
+  }
+  return coords[coords.length - 1];
+}
+
+// Off your route (when following one) or off any trail: where's the way back?
+function updateGuide() {
+  let target = null, dist = 0, label = "";
+  if (state.following && state.route) {
+    const loc = locateOnRoute(g, state.route, state.here);
+    if (loc.offRoute > 50) { target = pointAlong(state.route, loc.along); dist = loc.offRoute; label = "Your route"; }
+  } else {
+    const n = nearestOnTrail(g, state.here, 3000);
+    if (n && n.dist > 40) { target = n.point; dist = n.dist; label = n.name || "The nearest trail"; }
+  }
+  state.guide = target ? { dist, label, bearing: bearing(state.here, target) } : null;
+  setData("guide", target ? fc([line([state.here, target])]) : fc());
+}
+
+function relativeWord(rel) {
+  if (rel < 30 || rel > 330) return "ahead";
+  if (rel < 70) return "ahead to your right";
+  if (rel < 110) return "to your right";
+  if (rel < 160) return "behind you to the right";
+  if (rel < 200) return "behind you";
+  if (rel < 250) return "behind you to the left";
+  if (rel < 290) return "to your left";
+  return "ahead to your left";
+}
+const fmtDist = (m) => (m < 160 ? `${ft(m)} ft` : `${(m / M_PER_MI).toFixed(m < 1609 ? 2 : 1)} mi`);
 function updateHud() {
   const hud = $("#hud");
   const parts = [];
@@ -895,13 +1069,18 @@ function updateHud() {
   if (state.following && state.route) {
     if (state.here) {
       const loc = locateOnRoute(g, state.route, state.here);
-      parts.push(loc.offRoute > 60
-        ? `Off route by ${ft(loc.offRoute)} ft`
-        : `${(loc.along / M_PER_MI).toFixed(1)} mi in · ${(loc.remaining / M_PER_MI).toFixed(1)} mi to go`);
+      if (!state.guide) parts.push(`${(loc.along / M_PER_MI).toFixed(1)} mi in · ${(loc.remaining / M_PER_MI).toFixed(1)} mi to go`);
     } else parts.push("Waiting for GPS…");
   }
+  if (state.here && state.guide) {
+    const gd = state.guide;
+    const fresh = state.heading != null && Date.now() - (state.headingAt || 0) < 15000;
+    const rel = fresh ? (gd.bearing - state.heading + 360) % 360 : null;
+    parts.push(`<b>Off ${gd.label === "Your route" ? "route" : "trail"}:</b> ${esc(gd.label)} is ${fmtDist(gd.dist)} ${compassWord(gd.bearing)}` +
+      (rel != null ? ` <span class="rel-arrow" style="transform:rotate(${Math.round(rel)}deg)">↑</span> ${relativeWord(rel)}` : ""));
+  }
   hud.hidden = !parts.length;
-  hud.textContent = parts.join("  |  ");
+  hud.innerHTML = parts.map((x) => (x.includes("<") ? x : esc(x))).join("  |  ");
 }
 
 // The track in progress is saved on the device every few points, so a crash, a reload or the
@@ -936,6 +1115,7 @@ function setRecordingUi(on) {
 }
 
 function startRecording(resume = null) {
+  enableCompass();
   if (!startWatch()) return;
   state.recording = true;
   state.track = resume ? resume.coords : [];
@@ -1027,11 +1207,11 @@ async function loadWeather(lonlat, label) {
 // ------------------------------------------------------------------ offline maps
 
 let tileManifest = null;   // tiles/topo/manifest.json: which tiles this site hosts and their sizes
-const PARK_CACHE = "trail-tiles-park";
+let PARK_CACHE = "trail-tiles-park";   // becomes trail-tiles-park-<park id>
 const routeCache = (id) => `trail-tiles-route-${id}`;
 const offlineCapable = () => "serviceWorker" in navigator && "caches" in window && window.isSecureContext;
 const mb = (b) => (b / 1e6 < 10 ? (b / 1e6).toFixed(1) : Math.round(b / 1e6)) + " MB";
-const tileUrl = (k) => new URL(`tiles/topo/${k}.png`, location.href).href;
+const tileUrl = (k) => new URL(`${tilesBase()}${k}.png`, location.href).href;
 
 function setTopo(on) {
   state.topo = on;
@@ -1221,7 +1401,7 @@ async function renderOffline() {
   } else if (!tileManifest) {
     park.innerHTML = `<div class="card"><b>Offline maps aren't set up yet.</b>
       <div class="hint">On your computer, in the project folder, run:</div>
-      <pre style="white-space:pre-wrap;font-size:12px">python3 pipeline/build_offline.py</pre>
+      <pre style="white-space:pre-wrap;font-size:12px">python3 pipeline/build_park.py ${esc(parkId || "shenandoah")}</pre>
       <div class="hint">Then restart the app and refresh this page.</div></div>`;
   } else {
     const p = store.offlinePark;
@@ -1292,12 +1472,12 @@ async function renderPrecheck() {
   const items = [];   // [status: ok|warn|bad, text]
   // 1. map saved
   const saved = await routeMapSaved(r);
-  if (saved === null) items.push(["warn", tileManifest ? "Offline maps need https or localhost." : "Offline maps aren't set up yet (run build_offline.py on your computer)."]);
+  if (saved === null) items.push(["warn", tileManifest ? "Offline maps need https or localhost." : `Offline maps aren't set up for this park yet (run build_park.py ${esc(parkId || "")} on your computer).`]);
   else if (saved) items.push(["ok", "The map for this route is saved on this device."]);
   else items.push(["bad", `The map for this route isn't saved. Tap <b>Save offline</b> while you have signal.`]);
   // 2. app + trail data available offline
   let appOffline = false;
-  try { appOffline = !!navigator.serviceWorker?.controller && !!(await caches.match(new URL("data/network.json", location.href).href)); } catch { /* no caches */ }
+  try { appOffline = !!navigator.serviceWorker?.controller && !!(await caches.match(new URL(dataUrl(parkId), location.href).href)); } catch { /* no caches */ }
   items.push(appOffline ? ["ok", "The app and trail data will open without signal."] : ["warn", "The app isn't saved for offline use on this device yet (open it once over https)."]);
   const standalone = window.matchMedia?.("(display-mode: standalone)").matches || navigator.standalone;
   if (!standalone) items.push(["warn", "On your phone, open this from the home-screen icon. On iPhone, saved maps live inside the home-screen app, not Safari."]);
@@ -1311,19 +1491,40 @@ async function renderPrecheck() {
   // 4. daylight
   const start = r.coords[0];
   const sun = sunTimes(new Date(), start[1], start[0]);
-  const moving = predictMinutes(paceModel, r.len, r.gain, r.loss);
-  const withBreaks = moving * 1.25;
+  const tr = timeRange(r.len, r.gain, r.loss);
+  const withBreaks = tr.hi * 1.25;   // plan daylight around the slow end of your range
   if (sun) {
     const latest = new Date(sun.sunset.getTime() - (withBreaks + 30) * 60000);
     const t = (d) => d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     const now = new Date();
-    const txt = `Allow about ${fmtMin(withBreaks)} including breaks. Sunset today is ${t(sun.sunset)}; start by ${t(latest)} to finish half an hour before dark.`;
+    const txt = `Allow up to ${fmtMin(withBreaks)} including breaks (most likely ${fmtMin(tr.pred * 1.25)}). Sunset today is ${t(sun.sunset)}; start by ${t(latest)} to finish half an hour before dark.`;
     items.push(now > latest && now < sun.sunset ? ["bad", `If you start now you'll finish after dark. ${txt}`] : ["ok", txt]);
   }
   // 5. route warnings
-  const d = npsDifficulty(r.gain, r.len);
-  items.push([d.level >= 3 ? "warn" : "ok", `Park difficulty: <b>${d.label}</b> (NPS rating ${Math.round(d.score)}).`]);
+  const d = parkDifficulty(r.gain, r.len);
+  items.push([d.level >= 3 ? "warn" : "ok", d.kind === "nps" ? `Park difficulty: <b>${d.label}</b> (NPS rating ${Math.round(d.score)}).` : `Effort: <b>${d.label}</b> (like ${d.score.toFixed(1)} flat miles).`]);
+  if (r.motorized > 0) items.push(["warn", `${(r.motorized / M_PER_MI).toFixed(2)} mi of this route is on trails shared with ATVs or dirt bikes.`]);
+  if (meta().hunting_note) items.push(["warn", esc(meta().hunting_note)]);
   if (r.unofficial > 0) items.push(["bad", `${(r.unofficial / M_PER_MI).toFixed(2)} mi of this route is on unofficial paths.`]);
+  // permits
+  for (const pm of permitsFor(routeEdgeIds(state.routeNodes))) {
+    items.push(inSeason(pm)
+      ? ["bad", `Ticket needed today: <b>${esc(pm.name)}</b>. ${esc(pm.note)} <a href="${pm.url}" target="_blank" rel="noopener">Get tickets</a>`]
+      : ["ok", `${esc(pm.name)}: not required today (only ${esc(pm.season)}).`]);
+  }
+  // park alerts
+  const routeAlerts = alertsFor(routeTrailNames(r));
+  if (routeAlerts.length) {
+    for (const a of routeAlerts) items.push([alertLevel(a) === "bad" ? "bad" : "warn", `Park alert on your route: <b>${esc(a.title)}</b> ${a.url ? `<a href="${esc(a.url)}" target="_blank" rel="noopener">More</a>` : ""}`]);
+  } else if (parkAlerts?.items?.length) {
+    items.push(["warn", `${parkAlerts.items.length} park alert${parkAlerts.items.length > 1 ? "s" : ""} right now; none name your trails. Skim them in Conditions.`]);
+  } else if (!npsAlerts()) {
+    items.push(["warn", `Check the official alerts and closure orders before you go: <a href="${esc(meta().conditions_url || "#")}" target="_blank" rel="noopener">${esc(net.park)} alerts</a>.`]);
+  } else if (parkAlerts) {
+    items.push(["ok", `No park alerts (checked ${new Date(parkAlerts.fetched).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}).`]);
+  } else {
+    items.push(["warn", `Couldn't check park alerts. ${esc(PARK_TEXT_ALERTS)}`]);
+  }
   // 6. battery
   try {
     const b = await navigator.getBattery?.();
@@ -1342,18 +1543,325 @@ async function renderPrecheck() {
     if (act === "weather") { showTab("weather"); loadWeather(start, "the trailhead"); }
     if (act === "share") {
       const plan = planOf(r);
-      const text = `Hiking plan: ${plan.name}\n${mi(r.len)} mi, ${ft(r.gain)} ft climb (${d.label} on the Shenandoah NPS scale)\n` +
+      const text = `Hiking plan: ${plan.name}${net.park ? ` (${net.park})` : ""}\n${mi(r.len)} mi, ${ft(r.gain)} ft climb (${d.label}${d.kind === "nps" ? " on the Shenandoah NPS scale" : ""})\n` +
         `Expected about ${fmtMin(withBreaks)} with breaks.\nStart: ${start[1].toFixed(5)}, ${start[0].toFixed(5)} (https://maps.google.com/?q=${start[1].toFixed(5)},${start[0].toFixed(5)})\n` +
-        `If you haven't heard from me by ____, call 911 or Shenandoah's emergency line: (800) 732-0911.`;
+        `If you haven't heard from me by ____, ${meta().emergency || "call 911 or Shenandoah's emergency line: (800) 732-0911"}.`;
       try { await navigator.clipboard.writeText(text); toast("Trip plan copied. Paste it into a text to someone."); }
       catch { toast("Couldn't copy here. Select and copy it from the box below."); box.insertAdjacentHTML("beforeend", `<pre style="white-space:pre-wrap;font-size:12px">${esc(text)}</pre>`); }
     }
   };
 }
 
+
+// ------------------------------------------------------------------ permits & park alerts
+
+const permitOfEdge = new Map();   // edge id -> permit
+function buildPermits() {
+  for (const pm of PERMITS) {
+    if ((pm.park || "shenandoah") !== (parkId || "shenandoah")) continue;
+    for (const e of net.edges) {
+      if (!e.name || !pm.trails.test(e.name)) continue;
+      if (e.nodes.some((i) => haversine(net.nodes[i], pm.near) <= pm.radiusKm * 1000)) permitOfEdge.set(e.id, pm);
+    }
+  }
+}
+const inSeason = (pm, d = new Date()) => pm.months.includes(d.getMonth() + 1);
+function permitsFor(edgeIds) {
+  const out = new Set();
+  for (const id of edgeIds || []) if (permitOfEdge.has(id)) out.add(permitOfEdge.get(id));
+  return [...out];
+}
+function routeEdgeIds(nodes) {
+  const ids = new Set();
+  for (let k = 1; k < (nodes?.length || 0); k++) {
+    const a = nodes[k - 1], b = nodes[k];
+    const id = g.pairEdge.get(a < b ? `${a}-${b}` : `${b}-${a}`);
+    if (id !== undefined) ids.add(id);
+  }
+  return [...ids];
+}
+const routeTrailNames = (r) => [...new Set(r.legs.map((l) => l.name).filter((n) => n !== "Unnamed connector"))];
+function permitHtml(list) {
+  return list.map((pm) => inSeason(pm)
+    ? `<div class="alert">🎫 <b>${esc(pm.name)} required</b> (${esc(pm.season)}). ${esc(pm.note)} <a href="${pm.url}" target="_blank" rel="noopener">Get tickets</a></div>`
+    : `<div class="alert info">🎫 ${esc(pm.name)}: not needed today, but required ${esc(pm.season)}.</div>`).join("");
+}
+
+// Park alerts from the National Park Service API, saved on the device so they show offline too.
+let parkAlerts = null;   // { fetched, items: [{title, description, category, url, date}] }
+const alertsKey = () => `${storeKey}:alerts`;
+const alertLinks = new Map();   // trail name -> [alert]
+function alertLevel(a) {
+  const c = (a.category || "").toLowerCase();
+  return c.includes("closure") || c.includes("danger") ? "bad" : c.includes("caution") ? "warn" : "info";
+}
+// Park Service parks have a live alerts feed; other parks link to their official alerts page.
+const npsAlerts = () => (meta().agency || "nps") === "nps" && !!(meta().nps_code || !net.meta);
+async function loadAlerts(force = false) {
+  if (!npsAlerts()) { parkAlerts = null; renderAlerts(); return; }
+  try { parkAlerts = JSON.parse(localStorage.getItem(alertsKey()) || "null"); } catch { parkAlerts = null; }
+  const fresh = parkAlerts && Date.now() - parkAlerts.fetched < 3600e3;
+  if ((force || !fresh) && navigator.onLine) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 8000);
+    try {
+      const url = `https://developer.nps.gov/api/v1/alerts?parkCode=${encodeURIComponent(meta().nps_code || NPS_PARK_CODE)}&limit=50&api_key=${encodeURIComponent(NPS_API_KEY)}`;
+      const r = await fetch(url, { signal: ctl.signal });
+      if (!r.ok) throw new Error(r.status === 429 ? "the shared demo key is busy; add your own free key in js/config.js" : `the alerts service answered ${r.status}`);
+      const j = await r.json();
+      parkAlerts = {
+        fetched: Date.now(),
+        items: (j.data || []).map((a) => ({ title: a.title, description: a.description, category: a.category, url: a.url, date: a.lastIndexedDate })),
+      };
+      try { localStorage.setItem(alertsKey(), JSON.stringify(parkAlerts)); } catch { /* storage full */ }
+      state.alertsError = null;
+    } catch (ex) {
+      state.alertsError = ex.name === "AbortError" ? "no response (weak signal?)" : ex.message;
+    } finally { clearTimeout(timer); }
+  }
+  linkAlerts();
+  renderAlerts();
+  if (state.selected) selectTrail(state.selected, false);
+  if (state.route) renderRoute();
+}
+// An alert is linked to a trail when its text names that trail.
+function linkAlerts() {
+  alertLinks.clear();
+  for (const a of parkAlerts?.items || []) {
+    const text = `${a.title} ${a.description}`.toLowerCase();
+    for (const t of net.trails) {
+      const full = t.name.toLowerCase(), base = full.replace(/ trail$/, "");
+      if ((full.length >= 6 && text.includes(full)) || (base.length >= 8 && base !== full && text.includes(base))) {
+        if (!alertLinks.has(t.name)) alertLinks.set(t.name, []);
+        alertLinks.get(t.name).push(a);
+      }
+    }
+  }
+}
+function alertsFor(names) {
+  const out = new Set();
+  for (const n of names) for (const a of alertLinks.get(n) || []) out.add(a);
+  return [...out];
+}
+function alertsHtml(list) {
+  return list.map((a) => `<div class="alert ${alertLevel(a) === "info" ? "info" : ""}">⚠ <b>Park alert:</b> ${esc(a.title)}${a.url ? ` <a href="${esc(a.url)}" target="_blank" rel="noopener">More</a>` : ""}</div>`).join("");
+}
+function renderAlerts() {
+  const box = $("#park-alerts");
+  if (!box) return;
+  const hunting = meta().hunting_note ? `<div class="alert">🦌 ${esc(meta().hunting_note)}</div>` : "";
+  if (!npsAlerts()) {
+    box.innerHTML = `
+      <h3 style="margin-top:4px">Alerts &amp; closures</h3>
+      ${hunting}
+      <p class="hint">${esc(net.park)} doesn't have a live alerts feed the app can read, so check the official page before you go:</p>
+      ${meta().conditions_url ? `<p><a class="button" href="${esc(meta().conditions_url)}" target="_blank" rel="noopener">Official alerts &amp; closures</a></p>` : ""}
+      ${meta().conditions_note ? `<p class="hint">${esc(meta().conditions_note)}</p>` : ""}`;
+    return;
+  }
+  const when = parkAlerts ? new Date(parkAlerts.fetched).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : null;
+  const items = parkAlerts?.items || [];
+  const order = { bad: 0, warn: 1, info: 2 };
+  const sorted = items.slice().sort((a, b) => order[alertLevel(a)] - order[alertLevel(b)]);
+  box.innerHTML = `
+    <h3 style="margin-top:4px">Park alerts</h3>
+    ${hunting}
+    ${sorted.length ? sorted.map((a) => `
+      <div class="park-alert ${alertLevel(a)}">
+        <div><span class="pill ${alertLevel(a)}">${esc(a.category || "Alert")}</span> <b>${esc(a.title)}</b></div>
+        <div class="hint">${esc((a.description || "").slice(0, 320))}${(a.description || "").length > 320 ? "…" : ""}</div>
+        ${a.url ? `<div class="hint"><a href="${esc(a.url)}" target="_blank" rel="noopener">More from the park</a></div>` : ""}
+      </div>`).join("") : parkAlerts ? `<p class="hint">No alerts posted for the park right now.</p>` : ""}
+    <p class="hint">${when ? `Checked ${when}${navigator.onLine ? "" : " (saved; you're offline)"}.` : "Not checked yet."}
+      ${state.alertsError ? ` Couldn't update: ${esc(state.alertsError)}.` : ""}
+      Source: National Park Service. The park's own <a href="${esc(meta().conditions_url || PARK_CONDITIONS_URL)}" target="_blank" rel="noopener">alerts &amp; conditions page</a> can be more current. ${esc(meta().conditions_note ?? PARK_TEXT_ALERTS)}</p>
+    <div class="row"><button id="alerts-refresh">Check again</button></div>`;
+  $("#alerts-refresh").onclick = () => loadAlerts(true);
+}
+
+
+// ------------------------------------------------------------------ panel: collapsible sheet + tab order
+
+const TAB_DEFAULT = ["route", "places", "trails", "progress", "weather"];
+const TAB_LABEL = { route: "Route", places: "Places", trails: "Trails", progress: "My hikes", weather: "Conditions" };
+const TAB_ORDER_KEY = "trailapp:tabOrder";
+
+function tabOrder() {
+  try {
+    const o = JSON.parse(localStorage.getItem(TAB_ORDER_KEY) || "null");
+    if (Array.isArray(o) && o.length === TAB_DEFAULT.length && TAB_DEFAULT.every((t) => o.includes(t))) return o;
+  } catch { /* use default */ }
+  return TAB_DEFAULT.slice();
+}
+function saveTabOrder(o) {
+  try { localStorage.setItem(TAB_ORDER_KEY, JSON.stringify(o)); } catch { /* not saved */ }
+  applyTabOrder();
+  renderArrange();
+}
+function applyTabOrder() {
+  const nav = $("#tabs"), arrange = $("#btn-arrange");
+  for (const t of tabOrder()) nav.insertBefore(nav.querySelector(`[data-tab="${t}"]`), arrange);
+}
+function renderArrange() {
+  const o = tabOrder();
+  $("#arrange-list").innerHTML = o.map((t, i) => `
+    <li><span class="name">${i + 1}. ${TAB_LABEL[t]}${i === 0 ? ' <span class="meta">(opens first)</span>' : ""}</span>
+      <button data-move="${t}" data-dir="-1" ${i === 0 ? "disabled" : ""} aria-label="Move ${TAB_LABEL[t]} up">↑</button>
+      <button data-move="${t}" data-dir="1" ${i === o.length - 1 ? "disabled" : ""} aria-label="Move ${TAB_LABEL[t]} down">↓</button></li>`).join("");
+}
+
+const isPhone = () => window.matchMedia("(max-width: 800px)").matches;
+let sheet = "half";   // phone: collapsed | half | full;  computer: collapsed | half (shown)
+function sheetHeights() {
+  const head = $("#panel header").offsetHeight;
+  return { collapsed: head, half: Math.round(window.innerHeight * 0.45), full: Math.round(window.innerHeight * 0.88) };
+}
+function setSheet(next) {
+  sheet = next;
+  const panel = $("#panel");
+  panel.dataset.sheet = next;
+  if (isPhone()) {
+    $("#app").classList.remove("panel-hidden");
+    const h = sheetHeights()[next];
+    panel.style.height = `${h}px`;
+    document.documentElement.style.setProperty("--sheet-h", `${h}px`);
+    map?.setPadding({ top: 0, left: 0, right: 0, bottom: h });   // centre the map in the visible part
+    $("#btn-collapse").innerHTML = next === "collapsed" ? "&#9652;" : "&#9662;";
+    $("#btn-collapse").title = next === "collapsed" ? "Show the panel" : "Collapse the panel";
+    $("#btn-panel").hidden = true;
+  } else {
+    panel.style.height = "";
+    document.documentElement.style.setProperty("--sheet-h", "0px");
+    $("#app").classList.toggle("panel-hidden", next === "collapsed");
+    map?.setPadding({ top: 0, left: 0, right: 0, bottom: 0 });
+    $("#btn-collapse").innerHTML = "&raquo;";
+    $("#btn-collapse").title = "Hide the panel";
+    $("#btn-panel").hidden = next !== "collapsed";
+  }
+}
+
+// Drag the sheet by its top edge (phone), or tap the handle to collapse/expand.
+function initSheet() {
+  const panel = $("#panel"), header = $("#panel header");
+  let startY = null, startH = 0, moved = false;
+  header.addEventListener("pointerdown", (ev) => {
+    if (!isPhone() || ev.target.closest("button")) return;
+    startY = ev.clientY; startH = panel.offsetHeight; moved = false;
+    panel.classList.add("dragging");
+    header.setPointerCapture(ev.pointerId);
+  });
+  header.addEventListener("pointermove", (ev) => {
+    if (startY === null) return;
+    const dy = ev.clientY - startY;
+    if (Math.abs(dy) > 6) moved = true;
+    const hs = sheetHeights();
+    panel.style.height = `${Math.min(hs.full, Math.max(hs.collapsed, startH - dy))}px`;
+  });
+  const end = () => {
+    if (startY === null) return;
+    startY = null;
+    panel.classList.remove("dragging");
+    if (!moved) { setSheet(sheet === "collapsed" ? "half" : "collapsed"); return; }   // a tap
+    const h = panel.offsetHeight, hs = sheetHeights();
+    const nearest = Object.entries(hs).sort((a, b) => Math.abs(a[1] - h) - Math.abs(b[1] - h))[0][0];
+    setSheet(nearest);
+  };
+  header.addEventListener("pointerup", end);
+  header.addEventListener("pointercancel", end);
+  $("#btn-collapse").addEventListener("click", () => setSheet(sheet === "collapsed" ? "half" : "collapsed"));
+  $("#btn-panel").addEventListener("click", () => setSheet("half"));
+  window.addEventListener("resize", () => setSheet(sheet));
+  // the map needs telling when its box changes size (computer panel shown/hidden)
+  if ("ResizeObserver" in window) new ResizeObserver(() => map?.resize()).observe($("#map"));
+  $("#arrange-list").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-move]");
+    if (!b) return;
+    const o = tabOrder(), i = o.indexOf(b.dataset.move), j = i + Number(b.dataset.dir);
+    if (j < 0 || j >= o.length) return;
+    [o[i], o[j]] = [o[j], o[i]];
+    saveTabOrder(o);
+  });
+  $("#arrange-reset").addEventListener("click", () => saveTabOrder(TAB_DEFAULT.slice()));
+  $("#arrange-done").addEventListener("click", () => showTab(tabOrder()[0]));
+}
+
+
+// ------------------------------------------------------------------ parks
+
+function applyPenalties() {
+  setPenalties(g, { unofficial: !store.allowUnofficial, motorized: !store.allowMotorized });
+}
+
+function sharedUseHtml(edgeIds) {
+  const es = edgeIds.map((id) => g.edgeById.get(id));
+  const uses = [es.some((e) => e.h) && "horses", es.some((e) => e.b) && "bikes", es.some((e) => e.m) && "ATVs and dirt bikes"].filter(Boolean);
+  return uses.length ? `<div class="hint">Shared with ${uses.join(", ").replace(/, ([^,]*)$/, " and $1")}.</div>` : "";
+}
+
+// Which park to open: the link (#francis-marion), else the last one used, else the only one.
+function chooseParkId() {
+  const ids = parksIndex.map((p) => p.id);
+  const fromHash = location.hash.slice(1);
+  if (ids.includes(fromHash)) return fromHash;
+  let saved = null;
+  try { saved = localStorage.getItem(PARK_KEY); } catch { /* none */ }
+  if (ids.includes(saved)) return saved;
+  return ids.length === 1 ? ids[0] : null;
+}
+
+function selectPark(id) {
+  try { localStorage.setItem(PARK_KEY, id); } catch { /* not saved */ }
+  if (location.hash.slice(1) !== id) history.replaceState(null, "", `#${id}`);
+  location.reload();   // simplest way to swap every map layer, list and setting
+}
+
+async function showParkPicker(firstVisit) {
+  const box = $("#park-picker");
+  $("#pp-close").hidden = firstVisit;
+  $("#pp-title").textContent = firstVisit ? "Choose a park" : "Switch park";
+  const rows = await Promise.all(parksIndex.map(async (p) => {
+    let offline = false;
+    try { offline = await caches.has(`trail-tiles-park-${p.id}`); } catch { /* no caches */ }
+    return `<li data-park="${esc(p.id)}" class="${p.id === parkId ? "current" : ""}">
+      <span class="name"><b>${esc(p.name)}</b><br><span class="meta">${p.trails} trails · ${p.miles} mi${p.places ? ` · ${p.places} places` : ""}${offline ? " · ✓ offline map" : ""}${p.id === parkId ? " · open now" : ""}</span></span>
+      <button data-copy="${esc(p.id)}" title="Copy a link straight to this park">Link</button></li>`;
+  }));
+  $("#pp-list").innerHTML = rows.join("") || `<li class="hint">No parks built yet. Run python3 pipeline/build_park.py &lt;park&gt; on your computer.</li>`;
+  $("#pp-list").onclick = async (ev) => {
+    const copy = ev.target.closest("button[data-copy]");
+    if (copy) {
+      const url = `${location.origin}${location.pathname}#${copy.dataset.copy}`;
+      try { await navigator.clipboard.writeText(url); toast("Link copied. Send it to a friend to open this park directly."); }
+      catch { toast(url, 8000); }
+      return;
+    }
+    const li = ev.target.closest("li[data-park]");
+    if (li && li.dataset.park !== parkId) selectPark(li.dataset.park);
+    else if (li) box.hidden = true;
+  };
+  box.hidden = false;
+}
+
+// Offline maps used to live in one shared cache; each park now has its own. Clear the old one once.
+async function migrateOfflineStorage() {
+  if (!parkId || store.tilesLayout === 2 || !("caches" in window)) return;
+  try {
+    const had = (await caches.has("trail-tiles-park")) || store.offlineRoutes.length;
+    await caches.delete("trail-tiles-park");
+    for (const r of store.offlineRoutes) await caches.delete(routeCache(r.id));
+    store.offlinePark = null;
+    store.offlineRoutes = [];
+    store.tilesLayout = 2;
+    save();
+    if (had) toast("The app now keeps offline maps per park. Please download this park's map again (Offline button).", 9000);
+  } catch { /* try again next time */ }
+}
+
 // ------------------------------------------------------------------ wiring
 
 function showTab(tab) {
+  if (sheet === "collapsed") setSheet("half");   // whatever you opened should be visible
+  if (tab === "arrange") renderArrange();
   state.tab = tab;
   $("#btn-offline").classList.toggle("on", tab === "offline");
   if (tab === "offline") renderOffline();
@@ -1372,7 +1880,14 @@ function chips(sel, attr, fn) {
 }
 
 function wire() {
-  $("#tabs").addEventListener("click", (ev) => ev.target.dataset.tab && showTab(ev.target.dataset.tab));
+  $("#tabs").addEventListener("click", (ev) => {
+    const tab = ev.target.closest("button")?.dataset.tab;
+    if (!tab) return;
+    // tapping the tab that's already open collapses the panel on a phone (tap again to bring it back)
+    if (isPhone() && tab === state.tab && sheet !== "collapsed") { setSheet("collapsed"); return; }
+    showTab(tab);
+  });
+  initSheet();
   chips("#trail-filter", "f", (f) => { state.filter = f; renderTrailList(); });
   chips("#route-mode", "m", (m) => { state.routeMode = m; updateRouteHint(); });
   $("#place-cats").addEventListener("click", (ev) => {
@@ -1457,6 +1972,7 @@ function wire() {
       reportMarked(res, "Route marked as hiked");
     }
     if (act === "follow") {
+      enableCompass();
       state.following = !state.following;
       if (state.following && !startWatch()) state.following = false;
       renderRoute();
@@ -1499,6 +2015,7 @@ function wire() {
   });
 
   $("#btn-locate").addEventListener("click", () => {
+    enableCompass();   // must start from a tap on iPhone
     if (state.watchId === null) startWatch();
     else if (state.here) map.easeTo({ center: state.here, zoom: Math.max(map.getZoom(), 14) });
   });
@@ -1510,9 +2027,21 @@ function wire() {
   $("#show-saved").addEventListener("change", (ev) => { store.showSaved = ev.target.checked; save(); refreshSavedArea(); });
   $("#allow-unofficial").addEventListener("change", (ev) => {
     store.allowUnofficial = ev.target.checked;
-    g.avoid = !store.allowUnofficial;
+    applyPenalties();
     save();
     toast(store.allowUnofficial ? "Routes may now use unofficial paths (shown dashed)." : "Routes will stick to official trails where possible.");
+  });
+  $("#avoid-motorized").addEventListener("change", (ev) => {
+    store.allowMotorized = !ev.target.checked;
+    applyPenalties();
+    save();
+    toast(store.allowMotorized ? "Routes may use trails shared with ATVs and dirt bikes." : "Routes will avoid ATV and dirt-bike trails where possible.");
+  });
+  $("#park-switch").addEventListener("click", () => showParkPicker(false));
+  $("#pp-close").addEventListener("click", () => { $("#park-picker").hidden = true; });
+  window.addEventListener("hashchange", () => {
+    const id = location.hash.slice(1);
+    if (id && id !== parkId && parksIndex.some((p) => p.id === id)) selectPark(id);
   });
   $("#offline-park").addEventListener("click", (ev) => {
     const act = ev.target.dataset.act;
@@ -1537,42 +2066,68 @@ function wire() {
 
 async function main() {
   try {
-    const r = await fetch("data/network.json", { cache: "no-cache" });
+    const r = await fetch("data/parks.json", { cache: "no-cache" });
+    if (r.ok) parksIndex = await r.json();
+  } catch { /* older single-park layout */ }
+  parkId = chooseParkId();
+  if (!parkId && parksIndex.length > 1) {
+    // several parks and none chosen yet: ask first
+    registerServiceWorker();
+    $("#pp-close").addEventListener("click", () => { $("#park-picker").hidden = true; });
+    showParkPicker(true);
+    return;
+  }
+  if (parkId) { try { localStorage.setItem(PARK_KEY, parkId); } catch { /* fine */ } }
+  try {
+    const r = await fetch(dataUrl(parkId), { cache: "no-cache" });
     if (!r.ok) throw new Error(r.status);
     net = await r.json();
   } catch {
     $("#panel").innerHTML = `<div class="tab active"><h1>No trail data yet</h1>
-      <p>Run the data script first, then reload:</p><pre>python3 pipeline/build_data.py</pre></div>`;
+      <p>On your computer, build a park and reload:</p><pre>python3 pipeline/build_park.py shenandoah</pre>
+      ${navigator.onLine ? "" : "<p>You're offline, and this park hasn't been opened on this device with signal yet.</p>"}</div>`;
     return;
   }
+  PARK_CACHE = parkId ? `trail-tiles-park-${parkId}` : "trail-tiles-park";
   g = buildGraph(net);
   for (const e of net.edges) keyOf.set(e.id, edgeKey(net, e));
   for (const t of net.trails) trailByName.set(t.name, t);
   storeKey = `trailapp:v1:${net.park}`;
   load();
   refitPace();
-  g.avoid = !store.allowUnofficial;
+  applyPenalties();
   state.trackTimes = [];
-  document.title = `${net.park} trails`;
+  document.title = `${meta().short || net.park} trails`;
   $("#park-name").textContent = net.park;
+  $("#park-switch").classList.toggle("has-more", parksIndex.length > 1);
+  $("#motorized-option").hidden = !net.edges.some((e) => e.m);
   $("#attribution").textContent = `${net.attribution} Built ${net.generated.slice(0, 10)}.`;
   $("#weather-where").textContent = "Pick a trail and press “Weather here”, or use the map center.";
+  applyTabOrder();
+  setSheet("half");
+  showTab(tabOrder()[0]);
   buildPlaces();
+  buildPermits();
   try {
-    const r = await fetch("tiles/topo/manifest.json", { cache: "no-cache" });
+    const r = await fetch(`${tilesBase()}manifest.json`, { cache: "no-cache" });
     if (r.ok) tileManifest = await r.json();
   } catch { /* no offline tiles built yet */ }
   registerServiceWorker();
   wire();
   await initMap();
+  setSheet(sheet);   // now that the map exists, give it the right padding
   renderPlaceCats();
   renderPlaceList();
   renderTrailList();
   renderProgress();
   updateRouteHint();
   $("#allow-unofficial").checked = !!store.allowUnofficial;
+  $("#avoid-motorized").checked = !store.allowMotorized;
+  migrateOfflineStorage();
   refreshSavedArea();
   offerUnfinished();
+  loadAlerts();
+  window.addEventListener("online", () => loadAlerts());
   window.addEventListener("pagehide", () => saveRecording(true));
   document.addEventListener("visibilitychange", () => { if (document.hidden) saveRecording(true); });
 }

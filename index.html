@@ -25,22 +25,36 @@
       <button id="btn-basemap" title="Switch between street map and USGS topo">Topo</button>
       <button id="btn-locate" title="Show my location">&#9678;</button>
       <button id="btn-offline" title="Offline maps">&#8681; Offline</button>
+      <button id="btn-panel" title="Show the panel" hidden>&#9776; Panel</button>
     </div>
 
     <aside id="panel">
       <header>
-        <h1><span id="park-name">Trails</span> <span id="net-badge" hidden>Offline</span></h1>
+        <div id="sheet-handle" title="Drag or tap to resize"><span></span></div>
+        <div class="head-row">
+          <h1><button id="park-switch" title="Switch park"><span id="park-name">Trails</span><span class="caret"> ▾</span></button> <span id="net-badge" hidden>Offline</span></h1>
+          <button id="btn-collapse" title="Hide the panel to see more map">&#9662;</button>
+        </div>
         <nav id="tabs">
-          <button data-tab="trails" class="active">Trails</button>
-          <button data-tab="places">Places</button>
           <button data-tab="route">Route</button>
+          <button data-tab="places">Places</button>
+          <button data-tab="trails">Trails</button>
           <button data-tab="progress">My hikes</button>
-          <button data-tab="weather">Weather</button>
+          <button data-tab="weather">Conditions</button>
+          <button id="btn-arrange" data-tab="arrange" title="Arrange tabs">&#8943;</button>
         </nav>
       </header>
 
+      <!-- ARRANGE TABS -->
+      <section id="tab-arrange" class="tab">
+        <h3 style="margin-top:4px">Arrange tabs</h3>
+        <p class="hint">Move tabs up or down; the first one opens when the app starts. Saved on this device.</p>
+        <ul id="arrange-list" class="list"></ul>
+        <div class="row"><button id="arrange-reset">Reset to default</button><button id="arrange-done" class="primary">Done</button></div>
+      </section>
+
       <!-- TRAILS -->
-      <section id="tab-trails" class="tab active">
+      <section id="tab-trails" class="tab">
         <input id="trail-search" type="search" placeholder="Search trails">
         <div class="chips" id="trail-filter">
           <button data-f="all" class="active">All</button>
@@ -88,6 +102,7 @@
         </div>
         <p class="hint" id="route-hint"></p>
         <label class="hint check-label"><input type="checkbox" id="allow-unofficial"> Allow unofficial paths in routes (shown dashed on the map)</label>
+        <label class="hint check-label" id="motorized-option" hidden><input type="checkbox" id="avoid-motorized" checked> Avoid trails shared with ATVs and dirt bikes</label>
         <div class="row">
           <button id="route-undo">Undo</button>
           <button id="route-clear">Clear</button>
@@ -123,6 +138,8 @@
 
       <!-- WEATHER -->
       <section id="tab-weather" class="tab">
+        <div id="park-alerts"></div>
+        <h3>Weather</h3>
         <p class="hint" id="weather-where"></p>
         <div class="row"><button id="weather-refresh">Forecast for map center</button></div>
         <div id="weather"></div>
@@ -147,6 +164,15 @@
   </div>
 
   <div id="toast" hidden></div>
+
+  <div id="park-picker" hidden>
+    <div class="pp-card">
+      <h2 id="pp-title">Choose a park</h2>
+      <p class="hint">Your hikes, completed trails and offline maps are kept separately for each park; your pace carries over.</p>
+      <ul id="pp-list" class="list"></ul>
+      <div class="row"><button id="pp-close">Close</button></div>
+    </div>
+  </div>
 
   <script src="vendor/maplibre-gl.js"></script>
   <script type="module" src="js/app.js"></script>
