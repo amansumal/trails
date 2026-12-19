@@ -15,6 +15,21 @@
   "mapBytes": 23706552
  },
  {
+  "id": "piedmont-park",
+  "name": "Piedmont Park",
+  "short": "Piedmont Park",
+  "agency": "city",
+  "center": [
+   -84.37346,
+   33.7888
+  ],
+  "trails": 6,
+  "miles": 12,
+  "places": 48,
+  "built": "2026-12-19",
+  "mapBytes": 985388
+ },
+ {
   "id": "shenandoah",
   "name": "Shenandoah National Park",
   "short": "Shenandoah",

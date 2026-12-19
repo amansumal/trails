@@ -478,7 +478,7 @@ const CATS = {
   water: { label: "Water", icon: "💧", color: "#2563eb" },
   trailhead: { label: "Parking & trailheads", icon: "🅿️", color: "#334155" },
   history: { label: "History", icon: "🏛️", color: "#a16207" },
-  facilities: { label: "Picnic & restrooms", icon: "🚻", color: "#64748b" },
+  facilities: { label: "Picnic, restrooms & more", icon: "🚻", color: "#64748b" },
   mine: { label: "My places", icon: "⭐", color: "#db2777" },
 };
 const DEFAULT_CATS = ["summit", "waterfall", "view", "camp", "water", "trailhead", "mine"];
