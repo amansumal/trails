@@ -30,6 +30,21 @@
   "mapBytes": 985388
  },
  {
+  "id": "prentice-cooper",
+  "name": "Prentice Cooper State Forest",
+  "short": "Prentice Cooper",
+  "agency": "state",
+  "center": [
+   -85.4324,
+   35.10655
+  ],
+  "trails": 26,
+  "miles": 71,
+  "places": 31,
+  "built": "2026-12-19",
+  "mapBytes": 5568175
+ },
+ {
   "id": "shenandoah",
   "name": "Shenandoah National Park",
   "short": "Shenandoah",
